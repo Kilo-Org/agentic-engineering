@@ -1,0 +1,23 @@
+{
+  "skill_name": "pr-authorship-analysis", 
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Analyze PRs from last month to see who contributed what to our codebase.",
+      "expected_output": "Complete analysis of prior calendar month PRs with contributor rankings, bot PR identification showing real authors, total PR count, and team productivity insights. Should automatically calculate correct date range.",
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "I need a monthly contributor report for the team. Show me who was most active with PRs and what they worked on.",
+      "expected_output": "Detailed contributor rankings with PR counts, identification of real authors behind any bot PRs, summary statistics, and breakdown of contribution patterns for the completed prior month.",
+      "files": []
+    },
+    {
+      "id": 3, 
+      "prompt": "Can you tell me about our team's productivity last month? I want to understand PR patterns and who contributed what.",
+      "expected_output": "Comprehensive productivity analysis including total merged PRs, contributor statistics ranked by activity, bot PR analysis revealing actual human contributors, and insights into team collaboration patterns for the prior calendar month.",
+      "files": []
+    }
+  ]
+}
