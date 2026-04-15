@@ -66,6 +66,8 @@ For each branch identified in Phase 2, check whether a test exists that:
 
 A test that only checks the return value but not the side effect is incomplete. A test that checks a helper in isolation but not the orchestration function is not coverage for the orchestration branch.
 
+When a PR's purpose is to fix a race, conflict, idempotency, reconciliation, or state-transition bug, the test suite must prove the fix directly. Regression tests that only cover error translation at an outer layer are not sufficient if the core changed branch is a controller queue, lock, Durable Object return variant, guarded DB update, reconciliation decision, or other state-transition point.
+
 ### Phase 4: Check Testability
 
 If untested branches exist, check whether the function is testable without spinning up real external dependencies. Look for:
@@ -82,6 +84,43 @@ For each untested branch, produce a finding with:
 2. **Why it matters**: What breaks if this regresses (e.g., "stale `running` rows accumulate, UI never shows failure")
 3. **The test**: A concrete description of what the test should set up, call, and assert
 4. **Testability prerequisite**: If the function needs an injection seam added first, say so explicitly and point to the sibling that already has the pattern
+
+## Exhaustiveness Mode
+
+Use this mode when the user asks whether tests are exhaustive, whether coverage is sufficient, or when a PR adds tests for orchestration/state-transition logic. In this mode, do not only report production correctness bugs. Produce a coverage matrix for every changed orchestration branch, including branches whose implementation currently appears correct.
+
+For each changed branch, classify coverage as:
+
+| Coverage | Meaning |
+|----------|---------|
+| **Direct** | A test sets up this exact branch, calls the public orchestration path, and asserts both return value and side effect / absence of side effect. |
+| **Indirect** | A test exercises nearby behavior but does not prove this exact branch or side effect. |
+| **Missing** | No test proves this branch. |
+| **Not Needed** | Branch is trivial, unreachable in production, or duplicate of an already tested path with no behavioral difference. |
+
+Required matrix columns:
+
+| Function | Branch / condition | Expected behavior | Side effect | Coverage | Test file | Gap |
+|----------|--------------------|-------------------|-------------|----------|-----------|-----|
+
+Report missing coverage as findings even when production code appears correct, but calibrate severity as test-risk:
+
+| Test-risk severity | Criteria |
+|--------------------|----------|
+| **High** | Missing test for concurrency guard, persistence-vs-skip decision, terminal state transition, conflict/idempotency behavior, queue/lock recovery, or guarded DB update where the caller's return value depends on whether the write landed. |
+| **Medium** | Missing test for boundary normalization, fallback messages, sibling route symmetry, or malformed external response handling. |
+| **Low** | Missing test for defensive guards or trivial fallback behavior. |
+
+Do not treat "no production bug found" as "coverage is exhaustive." If the user asks specifically about test exhaustiveness, return the matrix and gaps even if the final merge recommendation is still approve.
+
+Examples of branches that require direct tests:
+
+- A mutex or queue added to serialize concurrent starts: test two concurrent starts produce one success and one conflict.
+- A queue designed not to stall after rejection: test a failed or rejected attempt followed by a successful attempt.
+- A Durable Object method returning `{ conflict }` instead of throwing: test each conflict-producing branch at the DO layer, not only at HTTP/platform layers.
+- Sibling web routes translating the same upstream conflict: test personal, organization, and admin variants symmetrically, or explicitly document why one is not exposed.
+- A guarded DB update with `WHERE status = 'running'`: test the zero-row/no-op case if the caller's return value depends on whether the write landed.
+- A boundary guard that accepts only a normalized return shape: test malformed or future-shaped boundary values when the guard is newly added to prevent crashes or inconsistent errors.
 
 ## Finding Format
 
