@@ -1,11 +1,13 @@
 ---
 name: review-ghost-rows
-description: Use when reviewing code that reconciles internal database state with external systems (controllers, third-party APIs, queues, caches). Identifies rows that can get stuck in non-terminal states (e.g., 'running', 'pending', 'processing') because the external system has moved on and no code path will ever resolve them. Produces actionable findings with the stuck condition, accumulation consequence, and fix pattern. Triggers on review of status polling, lifecycle reconciliation, instance reuse, external state sync, or any code where an internal row depends on an external system to reach a terminal state.
+description: Use when reviewing code that reconciles internal database state with external systems (controllers, third-party APIs, queues, caches). Identifies rows that can get stuck in non-terminal states (e.g., 'running', 'pending', 'processing') because the external system has moved on and no code path will ever resolve them. Also identifies rows that reach a terminal state but record the wrong outcome because the external system evicted the real result before reconciliation could capture it. Produces actionable findings with the stuck condition, accumulation consequence, and fix pattern. Triggers on review of status polling, lifecycle reconciliation, instance reuse, external state sync, or any code where an internal row depends on an external system to reach a terminal state.
 ---
 
 # Ghost Row Review
 
 Review code for ghost rows — database records that get stuck in a non-terminal state because the external system they depend on has moved on. These rows accumulate silently over time, inflating counts in dashboards, breaking admin queries, and masking real operational state.
+
+Also review for **phantom-terminal rows** — the inverse problem where a row *does* reach a terminal state, but records the wrong outcome (e.g., `'failed'` when the operation actually completed successfully) because the external system evicted the real result before reconciliation could capture it. See [The Phantom-Terminal Pattern](#the-phantom-terminal-pattern) below.
 
 ## When to Use
 
@@ -14,6 +16,7 @@ Review code for ghost rows — database records that get stuck in a non-terminal
 - Reviewing instance-reuse or resource-recycling flows where a new operation can replace an old one on the same external resource
 - Auditing status-transition code for rows that depend on external events to reach terminal states
 - Any code where a DB row stays in a non-terminal state (`running`, `pending`, `processing`, `provisioning`) and relies on a future external signal to resolve it
+- Reviewing code that writes a fallback terminal state (e.g., `'failed'`) when the external system has no record — check whether the fallback is honest about the uncertainty and preserves existing partial data
 
 ## Core Principle
 
@@ -32,6 +35,38 @@ Ghost rows arise from a specific sequence:
 ```
 
 The critical question for each reconciliation branch is: **after this branch executes, is there a concrete future event that will move this row to a terminal state?** If the answer is "no" or "only if conditions are exactly right," the row is at risk.
+
+## The Phantom-Terminal Pattern
+
+Phantom-terminal rows are the solved-but-lossy variant of ghost rows. The row reaches a terminal state (avoiding the ghost problem), but records an **incorrect outcome** because the external system already evicted the real result:
+
+```
+1. Internal row created in non-terminal state (e.g., status = 'running')
+2. External system completes the operation (success or failure)
+3. External system evicts the result (TTL expiry, memory limit, process restart)
+4. Reconciliation code polls the external system, gets "no record" (e.g., hasRun: false)
+5. Code correctly writes a terminal state (e.g., 'failed') to avoid a ghost row
+6. But the real outcome was different — data fidelity is permanently lost
+```
+
+This is a **strict improvement** over ghost rows (the row doesn't stay stuck forever), but it creates data-accuracy problems:
+- A run that actually succeeded appears as `'failed'` in the user's run history
+- Operational dashboards over-count failures and under-count successes
+- Users who triggered the race (e.g., clicked "cancel" just as a run finished) see misleading results
+
+### How to Review for Phantom-Terminal Rows
+
+When evaluating a "no record" / "evicted" branch in reconciliation code:
+
+1. **Is the fallback terminal state honest about the uncertainty?** The status should indicate "outcome unknown" rather than asserting a definitive result. If the code writes `'failed'`, ensure it uses a **distinguishable sentinel** (e.g., a distinct output message like `[run state unavailable: ...]`) so downstream consumers can tell "failed because outcome unknown" from "failed because the process crashed."
+
+2. **Is the limitation documented?** The function's docstring should explain that the fallback terminal state does not necessarily reflect the actual outcome — it means the real result was evicted from the external system. This prevents future readers from assuming the code is wrong and "fixing" it incorrectly.
+
+3. **Can a re-poll recover the real outcome?** Sometimes "no record" is transient (controller restart, temporary eviction). If the external system supports durable result storage, consider a single retry before falling back. If the external system's eviction is permanent (fire-and-forget, in-memory-only state), document that a re-poll cannot help.
+
+4. **Does the branch preserve existing partial data?** If the row already has partial output or progress from a previous poll (while the run was still active), the fallback persist should keep it (`row.output ?? SENTINEL`), not overwrite unconditionally. Partial real data is more valuable than the sentinel message.
+
+5. **Is the limitation symmetric across sibling functions?** If `getStatus` has this limitation, `cancel` likely does too. Both should document it and both should use the same sentinel conventions.
 
 ## Review Methodology
 
@@ -144,6 +179,34 @@ Ghost rows are silent individually — the damage comes from accumulation. Estim
 - Assert DB: row persisted as terminal, partial data preserved
 ```
 
+### Phantom-Terminal Finding Format
+
+```
+### Phantom-terminal: [condition that records wrong outcome]
+
+**Function**: `functionName` in `path/to/file.ts:LINE`
+
+**Trigger**: [e.g., "controller reports hasRun: false because the run completed and was evicted before the cancel/poll arrived"]
+
+**What's recorded**: [e.g., "'failed' with sentinel output, even though the run may have completed successfully"]
+
+**Data impact**: [e.g., "user sees 'failed' in run history for a run that actually succeeded; failure counts inflated"]
+
+**Mitigations present**:
+- [ ] Distinguishable sentinel output (can filter "outcome unknown" from real failures)
+- [ ] Limitation documented in docstring
+- [ ] Partial data preserved (`row.output ?? SENTINEL`, not unconditional overwrite)
+- [ ] Sibling functions have symmetric documentation
+
+**Mitigations missing**: [list any unchecked items above]
+
+**Suggested test**:
+- Setup: create row in non-terminal state, write partial output to the row
+- Configure external: return "no record" / evicted response
+- Call: `functionName({ ... })`
+- Assert: row persisted as terminal with partial output preserved (not overwritten by sentinel)
+```
+
 ## What NOT to Flag
 
 - **Rows with a guaranteed future resolver.** If a background cron job will catch and terminate stale rows within a bounded time, the reconciliation branch returning unchanged is acceptable — document the cron dependency in a comment.
@@ -156,7 +219,7 @@ Ghost rows are silent individually — the damage comes from accumulation. Estim
 | Severity | Criteria |
 |----------|----------|
 | **High** | Ghost rows accumulate on a routine operation (instance reuse, job replacement) with no cleanup job. Dashboard counts, admin queries, or billing calculations are affected. |
-| **Medium** | Ghost rows accumulate on an infrequent operation (rare edge case) or a cleanup job exists but runs on a long interval (hours/days). |
-| **Low** | Ghost rows are possible in theory but the trigger condition is extremely rare or the affected queries are not user/admin-facing. |
+| **Medium** | Ghost rows accumulate on an infrequent operation (rare edge case) or a cleanup job exists but runs on a long interval (hours/days). Phantom-terminal rows record wrong outcomes on a routine operation without a distinguishable sentinel. |
+| **Low** | Ghost rows are possible in theory but the trigger condition is extremely rare or the affected queries are not user/admin-facing. Phantom-terminal rows have all mitigations in place (sentinel, docs, partial data preserved) — the limitation is documented and operationally distinguishable. |
 
-Focus review time on high-severity findings where ghost rows accumulate on routine operations.
+Focus review time on high-severity findings where ghost rows accumulate on routine operations. For phantom-terminal findings, severity depends on whether the mitigations (sentinel, docs, partial data) are in place — a documented, distinguishable limitation is low severity; an undocumented one that silently corrupts history is medium.
