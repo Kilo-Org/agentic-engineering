@@ -1,6 +1,6 @@
 ---
 name: review-consistency-coverage
-description: Use when reviewing code that contains state-transition logic, orchestration functions, or consistency branches (e.g., polling, caching, sync, reconciliation). Identifies untested branches in functions that decide whether to persist, skip, transform, or short-circuit based on runtime conditions. Produces actionable findings with concrete test descriptions. Triggers on review of status polling, run lifecycle, cache invalidation, distributed state sync, or any function that coordinates multiple helpers behind conditional logic.
+description: Use when reviewing code that contains state-transition logic, orchestration functions, or consistency branches (e.g., polling, caching, sync, reconciliation). Identifies untested branches in functions that decide whether to persist, skip, transform, or short-circuit based on runtime conditions. Also triggers on composite payload validation where one invalid derived field could reject an entire payload of otherwise valid data (blast-radius bugs), on post-commit side-effect chains where optional work can prevent required follow-up work, and on retry/recovery paths that rebuild user-facing payloads from wall-clock time instead of durable original event timestamps. Produces actionable findings with concrete test descriptions. Triggers on review of status polling, run lifecycle, cache invalidation, distributed state sync, webhook after-callbacks, payment/email retry recovery, or any function that coordinates multiple helpers behind conditional logic.
 ---
 
 # Consistency Branch Coverage Review
@@ -13,6 +13,8 @@ Review code for untested consistency branches — conditional logic in orchestra
 - Reviewing orchestration functions that coordinate multiple helpers behind conditional branches
 - Auditing test coverage for functions that decide *whether* to call a side-effecting operation, not just testing the operation itself
 - Any function that matches the pattern: read state, call external system, branch on result, optionally persist
+- Reviewing webhook/background `after()` callbacks or post-commit workflows where multiple side effects are sequenced after the durable state change
+- Reviewing retry/recovery paths that reconstruct emails, receipts, audit entries, webhooks, or other user-facing payloads after durable state was already committed
 
 ## Core Principle
 
@@ -52,8 +54,48 @@ For each orchestration function, enumerate every distinct execution path. A bran
 | External system says "still active" + timestamps match | Return pass-through of external state | None |
 | External system says "terminal" + timestamps match | Persist terminal state, return it | DB write |
 | Race condition (row changed between read and write) | Return stale-safe result | None — write was no-op |
+| Optional post-commit side effect fails | Log/capture the failure and continue | Required follow-up side effects still run |
 
 Not every function has all of these. The point is to be exhaustive for the specific function under review.
+
+#### Composite Payload Validation Blast Radius
+
+When a schema validates a composite object (checkin payloads, telemetry bundles, status reports), check whether one invalid field causes the entire payload to be rejected. If the payload carries independent data streams (disk stats + CPU stats + network stats), validation failure on one stream should not silently drop all streams.
+
+Also check **derived value edge cases**: when a field is computed (e.g., `total - available`), the computation can produce values outside the schema's allowed range (negative numbers, `NaN`, `Infinity`). A `Math.max(0, ...)` clamp or returning `null` when the derivation is nonsensical prevents a single bad field from cascading into a full-payload rejection.
+
+| Branch condition | Expected behavior | Side effect |
+|---------|---------|---------|
+| Derived field produces out-of-range value (e.g., negative bytes) | Clamp or null the field; persist remaining valid data | Partial write — valid fields persisted, invalid field omitted or clamped |
+| Schema rejects entire composite payload due to one invalid field | Should NOT reject — validation blast radius must be scoped to the invalid field | Silent data loss of all co-located valid data |
+
+#### Post-Commit Side-Effect Blast Radius
+
+When a workflow commits durable state and then runs several follow-up side effects, classify the side effects by business criticality. Optional bonus/promo/analytics/reconciliation work must not be awaited in a way that prevents required user-facing or operationally required follow-up work, especially in webhook handlers where the provider may not retry after the HTTP response has already succeeded.
+
+Look for patterns like:
+
+| Sequence | Risk | Expected structure |
+|----------|------|--------------------|
+| Commit payment/credit row, then `after(async () => { await optionalBonus(); await requiredEmail(); })` | Optional failure suppresses required notification with no provider retry | Wrap optional step in its own catch/log block, or run required step in a separately protected block |
+| Post-commit workflow awaits analytics before idempotency marker/send | Analytics outage suppresses durable marker or send | Analytics best-effort; marker/send isolated |
+| Background job processes one user's optional cleanup before required terminal-state update | Cleanup failure leaves state stale | Required state transition first or protected from cleanup failure |
+
+Tests for this class should inject or mock the optional step to throw, then assert the required later side effect still occurs and any durable marker/state for that side effect is written.
+
+#### Retry Recovery Temporal Provenance
+
+When a retry, replay, or recovery branch detects that durable state already exists, check whether any user-facing payload is rebuilt from the current wall-clock time instead of the original committed event time. Recovery sends should describe the payment, transaction, or state transition that already happened, not the retry attempt.
+
+Look for patterns like:
+
+| Sequence | Risk | Expected structure |
+|----------|------|--------------------|
+| Duplicate payment webhook finds existing transaction, then sends receipt email with `new Date()` | Delayed Stripe replay shows a purchase date days after the user paid | Load `credit_transactions.created_at`, provider payment timestamp, or equivalent durable timestamp and pass it to the send path |
+| Outbox recovery rebuilds audit/event payload from retry time | Audit trail appears to record when recovery ran, not when the business event occurred | Persist or reload the business event timestamp before emitting recovered payload |
+| Idempotent retry reuses original amount/id but regenerates date/status metadata | User support and reconciliation tools see mixed original/retry provenance | Treat idempotency identity, amount, and timestamp as one provenance bundle from durable state |
+
+Tests for this class should insert the already-committed durable row with an old timestamp, trigger the duplicate/recovery branch, and assert the emitted payload contains the original timestamp rather than the current retry time.
 
 ### Phase 3: Audit Existing Tests
 
@@ -121,6 +163,9 @@ Examples of branches that require direct tests:
 - Sibling web routes translating the same upstream conflict: test personal, organization, and admin variants symmetrically, or explicitly document why one is not exposed.
 - A guarded DB update with `WHERE status = 'running'`: test the zero-row/no-op case if the caller's return value depends on whether the write landed.
 - A boundary guard that accepts only a normalized return shape: test malformed or future-shaped boundary values when the guard is newly added to prevent crashes or inconsistent errors.
+- A composite payload validated by a single schema (e.g., checkin with disk + CPU + network): test that one field producing an out-of-range derived value (negative bytes, NaN) does not cause the entire payload to be rejected, silently dropping all other valid data.
+- A derived field with arithmetic that can go out of range (e.g., `usedBytes = totalBytes - availableBytes` where `avail > total`): test the edge case to confirm the value is clamped or nulled rather than violating the schema constraint.
+- A retry/recovery email path for an already-committed payment or transaction: test that the duplicate branch uses the original row's created timestamp, not `new Date()` at retry time.
 
 ## Finding Format
 
